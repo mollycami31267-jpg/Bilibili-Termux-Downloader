@@ -76,8 +76,8 @@ sed 's|<manifest |<manifest package="com.dayue.bilidownloader" |' \
   --extra-packages com.yausername.youtubedl_android:com.yausername.ffmpeg:com.yausername.youtubedl_common \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
-  --version-code 1 \
-  --version-name 1.0 \
+  --version-code 2 \
+  --version-name 1.1 \
   "$WORK/compiled/app.zip" "$WORK/compiled/lib.zip"
 
 # --- compile ---------------------------------------------------------------

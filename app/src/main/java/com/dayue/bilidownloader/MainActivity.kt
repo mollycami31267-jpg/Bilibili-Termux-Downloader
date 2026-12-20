@@ -28,7 +28,6 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -37,6 +36,8 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.io.FileInputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -59,13 +60,21 @@ class MainActivity : Activity() {
     private lateinit var infoText: TextView
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
-    private lateinit var qualityGroup: RadioGroup
+    private val qualityButtons = mutableListOf<RadioButton>()
     private lateinit var downloadButton: Button
     private lateinit var parseButton: Button
     private lateinit var cancelButton: Button
     private lateinit var updateButton: Button
 
     private val processId = "bili-download"
+
+    companion object {
+        // Bilibili's anti-bot returns HTTP 412 to yt-dlp's default
+        // user-agent / missing Referer; a desktop-browser identity avoids it.
+        private const val BROWSER_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -216,20 +225,34 @@ class MainActivity : Activity() {
         // Quality + download card
         val actionCard = card()
         actionCard.addView(label("画质上限"))
-        qualityGroup = RadioGroup(this)
-        qualityGroup.orientation = RadioGroup.HORIZONTAL
+        // Two rows of two: four options in one horizontal row overflow on
+        // ~360dp-wide phones and cut off the "只要音频" label.
         val options = listOf("1080p" to 1080, "720p" to 720, "480p" to 480, "只要音频" to 0)
-        options.forEachIndexed { index, (text, value) ->
-            val radio = RadioButton(this)
-            radio.text = text
-            radio.id = View.generateViewId()
-            radio.tag = value
-            radio.textSize = 15f
-            radio.setPadding(dp(4), dp(6), dp(10), dp(6))
-            qualityGroup.addView(radio)
-            if (index == 0) qualityGroup.check(radio.id)
+        val qualityGrid = LinearLayout(this)
+        qualityGrid.orientation = LinearLayout.VERTICAL
+        options.chunked(2).forEach { rowOptions ->
+            val qualityRow = LinearLayout(this)
+            qualityRow.orientation = LinearLayout.HORIZONTAL
+            rowOptions.forEach { (text, value) ->
+                val radio = RadioButton(this)
+                radio.text = text
+                radio.id = View.generateViewId()
+                radio.tag = value
+                radio.textSize = 15f
+                radio.setPadding(dp(2), dp(6), dp(6), dp(6))
+                radio.setOnClickListener {
+                    qualityButtons.forEach { it.isChecked = it === radio }
+                }
+                qualityButtons += radio
+                qualityRow.addView(
+                    radio,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                )
+            }
+            qualityGrid.addView(qualityRow)
         }
-        actionCard.addView(qualityGroup)
+        qualityButtons.firstOrNull()?.isChecked = true
+        actionCard.addView(qualityGrid)
 
         downloadButton = pillButton("开始下载", primary = true)
         downloadButton.setOnClickListener { startDownload() }
@@ -355,6 +378,60 @@ class MainActivity : Activity() {
         }
     }
 
+    // --------------------------------------------------------- url resolve
+
+    /**
+     * Resolve b23.tv short links to the final bilibili.com URL before handing
+     * anything to yt-dlp. A raw b23.tv link falls through to yt-dlp's generic
+     * extractor, which Bilibili answers with HTTP 412. Tracking query params
+     * (spm_id_from, vd_source, share_*, ...) are stripped; ?p= (multi-part
+     * index) is kept. Runs on the executor thread; falls back to the
+     * original URL on any failure.
+     */
+    private fun resolveUrl(url: String): String {
+        val host = Uri.parse(url).host?.lowercase() ?: return url
+        if (host != "b23.tv" && !host.endsWith(".b23.tv")) {
+            return stripTrackingParams(url)
+        }
+        return try {
+            var current = url
+            repeat(5) {
+                val connection = URL(current).openConnection() as HttpURLConnection
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 10_000
+                connection.requestMethod = "GET"
+                connection.setRequestProperty("User-Agent", BROWSER_UA)
+                connection.setRequestProperty("Referer", "https://www.bilibili.com/")
+                val code = connection.responseCode
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                if (code in 300..399 && !location.isNullOrEmpty()) {
+                    current = URL(URL(current), location).toString()
+                } else {
+                    return stripTrackingParams(current)
+                }
+            }
+            stripTrackingParams(current)
+        } catch (e: Exception) {
+            url
+        }
+    }
+
+    private fun stripTrackingParams(url: String): String {
+        val uri = Uri.parse(url)
+        val page = uri.getQueryParameter("p")
+        val clean = uri.buildUpon().clearQuery().fragment(null)
+        if (!page.isNullOrEmpty()) clean.appendQueryParameter("p", page)
+        return clean.build().toString()
+    }
+
+    /** Browser-like headers on every yt-dlp request to avoid HTTP 412. */
+    private fun addBrowserHeaders(request: YoutubeDLRequest) {
+        request.addOption("--user-agent", BROWSER_UA)
+        request.addOption("--add-header", "Referer: https://www.bilibili.com/")
+    }
+
     // --------------------------------------------------------------- parse
 
     private fun parseVideo() {
@@ -363,8 +440,11 @@ class MainActivity : Activity() {
         setStatus("正在解析…")
         executor.execute {
             try {
-                val request = YoutubeDLRequest(url)
+                val resolved = resolveUrl(url)
+                if (resolved != url) runOnUiThread { urlInput.setText(resolved) }
+                val request = YoutubeDLRequest(resolved)
                 request.addOption("--no-playlist")
+                addBrowserHeaders(request)
                 val info = YoutubeDL.getInstance().getInfo(request)
                 val heights = info.formats
                     ?.filter { it.height > 0 && !it.vcodec.isNullOrEmpty() && it.vcodec != "none" }
@@ -396,7 +476,7 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------ download
 
     private fun selectedQuality(): Int {
-        val checked = qualityGroup.findViewById<RadioButton>(qualityGroup.checkedRadioButtonId)
+        val checked = qualityButtons.firstOrNull { it.isChecked }
         return (checked?.tag as? Int) ?: 1080
     }
 
@@ -417,8 +497,11 @@ class MainActivity : Activity() {
 
         executor.execute {
             try {
-                val request = YoutubeDLRequest(url)
+                val resolved = resolveUrl(url)
+                if (resolved != url) runOnUiThread { urlInput.setText(resolved) }
+                val request = YoutubeDLRequest(resolved)
                 request.addOption("--no-playlist")
+                addBrowserHeaders(request)
                 request.addOption("--continue")
                 request.addOption("--no-mtime")
                 if (quality == 0) {
