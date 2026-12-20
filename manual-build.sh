@@ -45,6 +45,7 @@ dl "$MAVEN/org/jetbrains/kotlin/kotlin-stdlib/1.9.23/kotlin-stdlib-1.9.23.jar" k
 dl "$MAVEN/org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.23/kotlin-compiler-embeddable-1.9.23.jar" kotlin-compiler.jar
 dl "$MAVEN/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar" trove4j.jar
 dl "$MAVEN/org/jetbrains/annotations/24.0.1/annotations-24.0.1.jar" annotations.jar
+dl "$MAVEN/com/google/zxing/core/3.5.3/core-3.5.3.jar" zxing-core.jar
 
 rm -rf "$WORK/aar" "$WORK/compiled" "$WORK/gen" "$WORK/classes" "$WORK/dex" "$WORK/staging"
 mkdir -p "$WORK/aar" "$WORK/compiled" "$WORK/gen" "$WORK/classes" "$WORK/dex" "$WORK/staging/lib/arm64-v8a"
@@ -76,15 +77,15 @@ sed 's|<manifest |<manifest package="com.dayue.bilidownloader" |' \
   --extra-packages com.yausername.youtubedl_android:com.yausername.ffmpeg:com.yausername.youtubedl_common \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
-  --version-code 3 \
-  --version-name 1.2 \
+  --version-code 4 \
+  --version-name 1.3 \
   "$WORK/compiled/app.zip" "$WORK/compiled/lib.zip"
 
 # --- compile ---------------------------------------------------------------
 find "$WORK/gen" -name 'R.java' > "$WORK/r-sources.txt"
 javac -cp "$ANDROID_JAR" -d "$WORK/classes" @"$WORK/r-sources.txt"
 
-CP="$ANDROID_JAR:$WORK/aar/library/classes.jar:$WORK/aar/ffmpeg/classes.jar:$WORK/aar/common/classes.jar:$DEPS/kotlin-stdlib.jar:$WORK/classes"
+CP="$ANDROID_JAR:$WORK/aar/library/classes.jar:$WORK/aar/ffmpeg/classes.jar:$WORK/aar/common/classes.jar:$DEPS/kotlin-stdlib.jar:$DEPS/zxing-core.jar:$WORK/classes"
 java -Xmx1024m \
   -cp "$DEPS/kotlin-compiler.jar:$DEPS/trove4j.jar:$DEPS/annotations.jar:$DEPS/kotlin-stdlib.jar" \
   org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
@@ -106,7 +107,8 @@ jar cf "$WORK/app-classes.jar" -C "$WORK/classes" .
   "$DEPS/jackson-annotations.jar" \
   "$DEPS/commons-io.jar" \
   "$DEPS/commons-compress.jar" \
-  "$DEPS/kotlin-stdlib.jar"
+  "$DEPS/kotlin-stdlib.jar" \
+  "$DEPS/zxing-core.jar"
 
 # --- package, align, sign ---------------------------------------------------
 cp "$WORK/dex/classes.dex" "$WORK/staging/classes.dex"

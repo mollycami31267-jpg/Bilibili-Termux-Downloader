@@ -2,12 +2,14 @@ package com.dayue.bilidownloader
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -24,6 +26,7 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -31,6 +34,8 @@ import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -53,10 +58,12 @@ import org.json.JSONObject
  * login. yt-dlp fetching the video webpage is anti-bot blocked (HTTP 412)
  * on the user's network, so it is only a last-resort fallback now.
  *
- * Only download content you own or are authorized to save. This app has no
- * account-cookie extraction and no member/paywall/DRM bypass features;
- * quality is whatever the public API returns unauthenticated. The only
- * cookie ever sent is an anonymous buvid3 device id, generated locally.
+ * Only download content you own or are authorized to save. No
+ * member/paywall/DRM bypass: quality is whatever the API returns for the
+ * current login state. Optional QR-code login uses the user's own Bilibili
+ * account; the resulting cookies are stored only in this app's private
+ * SharedPreferences on the device and are never logged or displayed.
+ * Unauthenticated requests carry at most an anonymous buvid3 device id.
  */
 class MainActivity : Activity() {
 
@@ -75,6 +82,11 @@ class MainActivity : Activity() {
     private lateinit var parseButton: Button
     private lateinit var cancelButton: Button
     private lateinit var updateButton: Button
+    private lateinit var loginStatusText: TextView
+    private lateinit var loginButton: Button
+    private lateinit var logoutButton: Button
+    private val loginPolling = AtomicBoolean(false)
+    @Volatile private var currentReferer: String = "https://www.bilibili.com/"
 
     private val processId = "bili-download"
     private val cancelRequested = AtomicBoolean(false)
@@ -236,15 +248,41 @@ class MainActivity : Activity() {
         infoCard.addView(infoText)
         content.addView(infoCard)
 
+        // Login card: optional QR login for higher quality. Cookies stay in
+        // app-private storage on this phone only.
+        val loginCard = card()
+        loginStatusText = TextView(this)
+        loginStatusText.textSize = 14f
+        loginStatusText.setTextColor(Color.parseColor("#18191C"))
+        loginCard.addView(loginStatusText)
+        val loginHint = TextView(this)
+        loginHint.text = "扫码登录自己的 B 站账号后，未登录被限制的画质（如 720p/1080p）" +
+            "通常就能拿到。登录信息只保存在这台手机的 App 私有空间里，不会上传到任何地方。"
+        loginHint.textSize = 12f
+        loginHint.setTextColor(Color.parseColor("#9499A0"))
+        loginHint.setLineSpacing(0f, 1.5f)
+        loginHint.setPadding(0, dp(6), 0, 0)
+        loginCard.addView(loginHint)
+        loginButton = pillButton("扫码登录 B 站", primary = false)
+        loginButton.setOnClickListener { startQrLogin() }
+        logoutButton = pillButton("退出登录", primary = false)
+        logoutButton.setOnClickListener { logout() }
+        loginCard.addView(row(loginButton, logoutButton))
+        content.addView(loginCard)
+        refreshLoginUi()
+
         // Quality + download card
         val actionCard = card()
         actionCard.addView(label("画质上限"))
-        // Two rows of two: four options in one horizontal row overflow on
-        // ~360dp-wide phones and cut off the "只要音频" label.
-        val options = listOf("1080p" to 1080, "720p" to 720, "480p" to 480, "只要音频" to 0)
+        // Rows of 3 + 2: five options in one horizontal row would overflow
+        // on ~360dp-wide phones and cut labels off.
+        val options = listOf(
+            "最高画质" to Int.MAX_VALUE, "1080p" to 1080, "720p" to 720,
+            "480p" to 480, "只要音频" to 0
+        )
         val qualityGrid = LinearLayout(this)
         qualityGrid.orientation = LinearLayout.VERTICAL
-        options.chunked(2).forEach { rowOptions ->
+        options.chunked(3).forEach { rowOptions ->
             val qualityRow = LinearLayout(this)
             qualityRow.orientation = LinearLayout.HORIZONTAL
             rowOptions.forEach { (text, value) ->
@@ -252,7 +290,7 @@ class MainActivity : Activity() {
                 radio.text = text
                 radio.id = View.generateViewId()
                 radio.tag = value
-                radio.textSize = 15f
+                radio.textSize = 14f
                 radio.setPadding(dp(2), dp(6), dp(6), dp(6))
                 radio.setOnClickListener {
                     qualityButtons.forEach { it.isChecked = it === radio }
@@ -296,8 +334,9 @@ class MainActivity : Activity() {
         content.addView(progressCard)
 
         val hint = TextView(this)
-        hint.text = "仅下载你自己投稿或已获授权保存的内容。未登录状态下可获得的画质可能受平台限制；" +
-            "会员/付费内容请使用 B 站官方缓存。下载时请保持本 App 在前台，华为系统可能会杀后台。"
+        hint.text = "仅下载你自己投稿或已获授权保存的内容。未登录状态下可获得的画质可能受平台限制" +
+            "（常见上限 480p），扫码登录后通常可达 1080p；会员/付费内容请使用 B 站官方缓存。" +
+            "下载时请保持本 App 在前台，华为系统可能会杀后台。"
         hint.textSize = 12f
         hint.setTextColor(Color.parseColor("#9499A0"))
         hint.setLineSpacing(0f, 1.6f)
@@ -454,6 +493,223 @@ class MainActivity : Activity() {
         request.addOption("--add-header", "Referer: https://www.bilibili.com/")
     }
 
+
+    // ------------------------------------------------------ QR-code login
+    //
+    // Optional login with the user's own Bilibili account via the web QR
+    // flow. Cookies are kept only in app-private SharedPreferences, are
+    // never logged/displayed, and logout wipes them. Unauthenticated use
+    // keeps working exactly as before.
+
+    private fun accountPrefs() = getSharedPreferences("bili_account", Context.MODE_PRIVATE)
+
+    private fun storedLoginCookies(): String? =
+        accountPrefs().getString("cookies", null)?.takeIf { it.isNotEmpty() }
+
+    private fun isLoggedIn(): Boolean = storedLoginCookies() != null
+
+    private fun refreshLoginUi() {
+        val uname = accountPrefs().getString("uname", null)
+        loginStatusText.text = when {
+            !isLoggedIn() -> "未登录（画质可能被限制在 480p）"
+            !uname.isNullOrEmpty() -> "已登录：$uname"
+            else -> "已登录"
+        }
+        logoutButton.isEnabled = isLoggedIn()
+        loginButton.text = if (isLoggedIn()) "重新扫码登录" else "扫码登录 B 站"
+    }
+
+    private fun logout() {
+        accountPrefs().edit().clear().apply()
+        refreshLoginUi()
+        toast("已退出登录，本地登录信息已清除")
+        setStatus("已退出登录。")
+    }
+
+    /** Login cookies (+ anonymous buvid3 when asked) as one Cookie header. */
+    private fun combinedCookie(includeAnon: Boolean): String? {
+        val parts = mutableListOf<String>()
+        storedLoginCookies()?.let { parts += it }
+        if (includeAnon && parts.none { it.contains("buvid3=") }) {
+            parts += anonymousCookie()
+        }
+        return parts.joinToString("; ").takeIf { it.isNotEmpty() }
+    }
+
+    private fun startQrLogin() {
+        if (!loginPolling.compareAndSet(false, true)) return
+        setStatus("正在生成登录二维码…")
+        Thread {
+            try {
+                val (code, body, _) = httpGetRaw(
+                    "https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
+                    combinedCookie(includeAnon = true),
+                    referer = "https://www.bilibili.com/"
+                )
+                val json = JSONObject(body)
+                val data = json.optJSONObject("data")
+                val qrUrl = data?.optString("url").orEmpty()
+                val qrKey = data?.optString("qrcode_key").orEmpty()
+                if (code != 200 || qrUrl.isEmpty() || qrKey.isEmpty()) {
+                    throw ApiException("二维码生成失败（HTTP $code）")
+                }
+                val bitmap = makeQrBitmap(qrUrl, 640)
+                runOnUiThread { showQrDialog(bitmap, qrKey) }
+            } catch (e: Exception) {
+                loginPolling.set(false)
+                runOnUiThread { setStatus("生成登录二维码失败：${e.message}") }
+            }
+        }.start()
+    }
+
+    private fun makeQrBitmap(content: String, size: Int): Bitmap {
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) {
+            for (y in 0 until size) {
+                bitmap.setPixel(x, y, if (matrix[x, y]) Color.BLACK else Color.WHITE)
+            }
+        }
+        return bitmap
+    }
+
+    private fun showQrDialog(bitmap: Bitmap, qrKey: String) {
+        val layout = LinearLayout(this)
+        layout.orientation = LinearLayout.VERTICAL
+        layout.gravity = Gravity.CENTER_HORIZONTAL
+        layout.setPadding(dp(20), dp(16), dp(20), dp(8))
+        val image = ImageView(this)
+        image.setImageBitmap(bitmap)
+        image.layoutParams = LinearLayout.LayoutParams(dp(240), dp(240))
+        layout.addView(image)
+        val tip = TextView(this)
+        tip.text = "用 B 站 App 扫码并确认登录"
+        tip.textSize = 14f
+        tip.gravity = Gravity.CENTER
+        tip.setPadding(0, dp(12), 0, 0)
+        layout.addView(tip)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("扫码登录 B 站")
+            .setView(layout)
+            .setNegativeButton("取消") { _, _ -> loginPolling.set(false) }
+            .setOnCancelListener { loginPolling.set(false) }
+            .create()
+        dialog.setOnDismissListener { loginPolling.set(false) }
+        dialog.show()
+        setStatus("等待扫码…")
+        Thread { pollQrLogin(qrKey, dialog, tip) }.start()
+    }
+
+    private fun pollQrLogin(qrKey: String, dialog: AlertDialog, tip: TextView) {
+        val deadline = System.currentTimeMillis() + 180_000
+        try {
+            while (loginPolling.get() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(2_000)
+                if (!loginPolling.get()) return
+                val (httpCode, body, setCookies) = try {
+                    httpGetRaw(
+                        "https://passport.bilibili.com/x/passport-login/web/qrcode/poll" +
+                            "?qrcode_key=$qrKey",
+                        combinedCookie(includeAnon = true),
+                        referer = "https://www.bilibili.com/"
+                    )
+                } catch (e: Exception) {
+                    continue
+                }
+                if (httpCode != 200) continue
+                val data = try {
+                    JSONObject(body).optJSONObject("data")
+                } catch (e: Exception) {
+                    null
+                } ?: continue
+                when (data.optInt("code", -1)) {
+                    0 -> {
+                        // Success: cookies arrive via Set-Cookie headers;
+                        // some responses also embed them in data.url query.
+                        val cookies = collectLoginCookies(setCookies, data.optString("url"))
+                        if (cookies.isEmpty()) {
+                            runOnUiThread {
+                                dialog.dismiss()
+                                setStatus("登录成功但没拿到登录信息，请重试扫码。")
+                            }
+                            return
+                        }
+                        accountPrefs().edit().putString("cookies", cookies).apply()
+                        val uname = fetchUname()
+                        if (!uname.isNullOrEmpty()) {
+                            accountPrefs().edit().putString("uname", uname).apply()
+                        }
+                        runOnUiThread {
+                            dialog.dismiss()
+                            refreshLoginUi()
+                            setStatus(
+                                if (!uname.isNullOrEmpty()) "登录成功：$uname，现在可以下载更高画质了。"
+                                else "登录成功，现在可以下载更高画质了。"
+                            )
+                        }
+                        return
+                    }
+                    86090 -> runOnUiThread { tip.text = "已扫码，请在 B 站 App 里确认登录" }
+                    86038 -> {
+                        runOnUiThread {
+                            dialog.dismiss()
+                            setStatus("二维码已过期，请重新点「扫码登录 B 站」。")
+                        }
+                        return
+                    }
+                    // 86101 = not scanned yet; keep polling.
+                }
+            }
+            if (loginPolling.get()) {
+                runOnUiThread {
+                    dialog.dismiss()
+                    setStatus("扫码登录超时，请重试。")
+                }
+            }
+        } finally {
+            loginPolling.set(false)
+        }
+    }
+
+    /**
+     * Extract the session cookies we need from Set-Cookie headers, falling
+     * back to query params in the poll success URL. Values are stored
+     * privately and never shown.
+     */
+    private fun collectLoginCookies(setCookies: List<String>, successUrl: String): String {
+        val wanted = listOf("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid")
+        val found = LinkedHashMap<String, String>()
+        for (header in setCookies) {
+            val pair = header.substringBefore(';').trim()
+            val name = pair.substringBefore('=').trim()
+            val value = pair.substringAfter('=', "").trim()
+            if (name in wanted && value.isNotEmpty()) found[name] = value
+        }
+        if (found.isEmpty() && successUrl.isNotEmpty()) {
+            val uri = Uri.parse(successUrl)
+            for (name in wanted) {
+                uri.getQueryParameter(name)?.takeIf { it.isNotEmpty() }
+                    ?.let { found[name] = it }
+            }
+        }
+        return found.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    private fun fetchUname(): String? {
+        return try {
+            val (code, body) = httpGetText(
+                "https://api.bilibili.com/x/web-interface/nav",
+                combinedCookie(includeAnon = true)
+            )
+            if (code != 200) return null
+            val data = JSONObject(body).optJSONObject("data") ?: return null
+            if (!data.optBoolean("isLogin")) null
+            else data.optString("uname").takeIf { it.isNotEmpty() }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     // --------------------------------------------------- bilibili public API
     //
     // v1.2 primary path. The video webpage is anti-bot blocked (HTTP 412)
@@ -486,7 +742,10 @@ class MainActivity : Activity() {
     private data class PlayInfo(
         val videos: List<StreamInfo>,
         val audios: List<StreamInfo>,
-        val durlSegments: List<List<String>>
+        val durlSegments: List<List<String>>,
+        val html5Segments: List<List<String>> = emptyList(),
+        val html5Height: Int = 0,
+        val qualityId: Int = 0
     )
 
     /** BV id + page index from a resolved URL; av ids supported too. */
@@ -497,7 +756,12 @@ class MainActivity : Activity() {
         return null
     }
 
-    private fun httpGetText(url: String, cookie: String?): Pair<Int, String> {
+    /** GET returning (HTTP code, body, Set-Cookie header values). */
+    private fun httpGetRaw(
+        url: String,
+        cookie: String?,
+        referer: String = "https://www.bilibili.com/"
+    ): Triple<Int, String, List<String>> {
         val connection = URL(url).openConnection() as HttpURLConnection
         activeConnection = connection
         try {
@@ -506,17 +770,27 @@ class MainActivity : Activity() {
             connection.readTimeout = 20_000
             connection.requestMethod = "GET"
             connection.setRequestProperty("User-Agent", BROWSER_UA)
-            connection.setRequestProperty("Referer", "https://www.bilibili.com/")
+            connection.setRequestProperty("Referer", referer)
+            connection.setRequestProperty("Origin", "https://www.bilibili.com")
             connection.setRequestProperty("Accept", "application/json, text/plain, */*")
+            connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             if (!cookie.isNullOrEmpty()) connection.setRequestProperty("Cookie", cookie)
             val code = connection.responseCode
+            val setCookies = connection.headerFields.entries
+                .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
+                .flatMap { it.value }
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            return code to body
+            return Triple(code, body, setCookies)
         } finally {
             if (activeConnection === connection) activeConnection = null
             connection.disconnect()
         }
+    }
+
+    private fun httpGetText(url: String, cookie: String?): Pair<Int, String> {
+        val (code, body, _) = httpGetRaw(url, cookie)
+        return code to body
     }
 
     /**
@@ -553,15 +827,15 @@ class MainActivity : Activity() {
     }
 
     /**
-     * GET a JSON API endpoint. First try bare; on HTTP error or code != 0
-     * (e.g. -404 / 风控), retry once with the anonymous buvid3 cookie.
-     * Throws ApiException carrying the API code/message.
+     * GET a JSON API endpoint. Sends stored login cookies when present;
+     * on HTTP error or code != 0 (e.g. -404 / 风控), retries once with the
+     * anonymous buvid3 cookie added. Throws ApiException with code/message.
      */
     private fun apiGet(url: String): JSONObject {
         var lastError = "未知错误"
         for (attempt in 0..1) {
             if (cancelRequested.get()) throw CanceledException()
-            val cookie = if (attempt == 0) null else anonymousCookie()
+            val cookie = combinedCookie(includeAnon = attempt > 0)
             try {
                 val (httpCode, body) = httpGetText(url, cookie)
                 if (httpCode != 200) {
@@ -682,43 +956,85 @@ class MainActivity : Activity() {
                 if (urls.isNotEmpty()) segments += urls.distinct()
             }
         }
-        return PlayInfo(videos, audios, segments)
+        return PlayInfo(videos, audios, segments, qualityId = data.optInt("quality"))
+    }
+
+    private fun qnToHeight(qn: Int): Int = when (qn) {
+        127, 125, 120 -> 2160
+        116 -> 1080
+        112 -> 1080
+        80 -> 1080
+        74, 64 -> 720
+        32 -> 480
+        16 -> 360
+        else -> 0
     }
 
     /**
-     * Play-url lookup with fallbacks:
-     * 1. DASH (fnval=4048) — separate video/audio streams, best quality.
-     * 2. html5 platform variant — progressive MP4 (usually <=720p).
-     * 3. fnval=0 — legacy durl segments.
+     * Play-url lookup. Fetches both:
+     * 1. DASH (fnval=4048) — separate video/audio streams, best quality;
+     *    qn=127 asks for the highest the account/video allows.
+     * 2. html5 progressive MP4 (platform=html5&high_quality=1&fnval=1) —
+     *    often 720p even unauthenticated, and a fallback when DASH CDN
+     *    nodes answer HTTP 567.
+     * Falls back to legacy fnval=0 durl segments if both come back empty.
      */
     private fun fetchPlayInfo(meta: VideoMeta, qualityHeight: Int): PlayInfo {
         val qn = when {
+            qualityHeight == Int.MAX_VALUE -> 127
             qualityHeight >= 1080 -> 80
             qualityHeight >= 720 -> 64
             qualityHeight >= 480 -> 32
-            else -> 80
+            else -> 127
         }
         val base = "https://api.bilibili.com/x/player/playurl" +
             "?bvid=${meta.bvid}&cid=${meta.cid}&qn=$qn&otype=json"
-        val variants = listOf(
-            "$base&fnval=4048&fourk=1&fnver=0",
-            "$base&fnval=1&platform=html5&high_quality=1",
-            "$base&fnval=0&fnver=0"
-        )
+        var dash: PlayInfo? = null
+        var html5: PlayInfo? = null
         var lastError: Exception? = null
-        for (url in variants) {
-            try {
-                val json = apiGet(url)
-                val data = json.optJSONObject("data")
-                    ?: throw ApiException("playurl 接口没有返回 data")
-                val info = parsePlayInfo(data)
-                if (info.videos.isNotEmpty() || info.durlSegments.isNotEmpty()) return info
-                lastError = ApiException("playurl 没有返回可用流（可能需要登录或该视频受限）")
-            } catch (e: CanceledException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
-            }
+        try {
+            val data = apiGet("$base&fnval=4048&fourk=1&fnver=0")
+                .optJSONObject("data") ?: throw ApiException("playurl 接口没有返回 data")
+            dash = parsePlayInfo(data)
+        } catch (e: CanceledException) {
+            throw e
+        } catch (e: Exception) {
+            lastError = e
+        }
+        try {
+            val data = apiGet("$base&fnval=1&platform=html5&high_quality=1")
+                .optJSONObject("data") ?: throw ApiException("playurl 接口没有返回 data")
+            html5 = parsePlayInfo(data)
+        } catch (e: CanceledException) {
+            throw e
+        } catch (e: Exception) {
+            if (lastError == null) lastError = e
+        }
+        val dashVideos = dash?.videos.orEmpty()
+        val html5Segments = html5?.durlSegments.orEmpty()
+        if (dashVideos.isNotEmpty() || html5Segments.isNotEmpty() ||
+            dash?.durlSegments?.isNotEmpty() == true
+        ) {
+            return PlayInfo(
+                videos = dashVideos,
+                audios = dash?.audios.orEmpty(),
+                durlSegments = dash?.durlSegments.orEmpty(),
+                html5Segments = html5Segments,
+                html5Height = qnToHeight(html5?.qualityId ?: 0),
+                qualityId = dash?.qualityId ?: 0
+            )
+        }
+        // Legacy durl as a last resort.
+        try {
+            val data = apiGet("$base&fnval=0&fnver=0")
+                .optJSONObject("data") ?: throw ApiException("playurl 接口没有返回 data")
+            val info = parsePlayInfo(data)
+            if (info.videos.isNotEmpty() || info.durlSegments.isNotEmpty()) return info
+            lastError = ApiException("playurl 没有返回可用流（可能需要登录或该视频受限）")
+        } catch (e: CanceledException) {
+            throw e
+        } catch (e: Exception) {
+            lastError = e
         }
         throw ApiException("获取播放地址失败：${lastError?.message ?: "未知错误"}")
     }
@@ -760,8 +1076,8 @@ class MainActivity : Activity() {
                 val (id, page) = parseVideoId(resolved)
                     ?: throw ApiException("链接里没有 BV 号")
                 val meta = fetchVideoMeta(id, page)
-                val play = fetchPlayInfo(meta, 1080)
-                val heights = play.videos.map { it.height }
+                val play = fetchPlayInfo(meta, Int.MAX_VALUE)
+                val heights = (play.videos.map { it.height } + play.html5Height)
                     .filter { it > 0 }.distinct().sortedDescending()
                 val lines = mutableListOf<String>()
                 lines += meta.title
@@ -776,8 +1092,11 @@ class MainActivity : Activity() {
                 }
                 if (heights.isNotEmpty()) {
                     lines += "可用画质：" + heights.joinToString(" / ") { "${it}p" }
-                } else if (play.durlSegments.isNotEmpty()) {
+                } else if (play.durlSegments.isNotEmpty() || play.html5Segments.isNotEmpty()) {
                     lines += "可用画质：整段文件（画质由接口决定）"
+                }
+                if (!isLoggedIn()) {
+                    lines += "提示：未登录画质受限，扫码登录后通常可达 1080p。"
                 }
                 runOnUiThread {
                     infoText.text = lines.joinToString("\n")
@@ -917,6 +1236,7 @@ class MainActivity : Activity() {
             ?: throw ApiException("链接里没有 BV 号")
         runOnUiThread { setStatus("正在获取视频信息…") }
         val meta = fetchVideoMeta(id, page)
+        currentReferer = "https://www.bilibili.com/video/${meta.bvid}/"
         val play = fetchPlayInfo(meta, quality)
         val baseName = sanitizeFileName(meta.title) + " [${meta.bvid}]"
         val tmpDir = File(outDir, "tmp-${System.currentTimeMillis()}")
@@ -952,9 +1272,18 @@ class MainActivity : Activity() {
             }
 
             val video = chooseVideo(play.videos, quality)
-            if (video != null) {
+            val dashHeight = video?.height ?: 0
+            val html5Usable = play.html5Segments.isNotEmpty()
+            // Whichever path yields the highest actual height within the
+            // cap goes first; the other is the fallback (e.g. DASH CDN
+            // answering HTTP 567 while the html5 MP4 node works).
+            val preferHtml5 = html5Usable && play.html5Height > dashHeight &&
+                play.html5Height <= quality
+
+            fun viaDash(): File {
+                val v = video ?: throw ApiException("没有 DASH 视频流")
                 val videoFile = File(tmpDir, "video.m4s")
-                downloadStream(video.urls, videoFile, "视频 ${video.height}p", 0, 78)
+                downloadStream(v.urls, videoFile, "视频 ${v.height}p", 0, 78)
                 val audio = chooseAudio(play.audios)
                 if (audio == null) {
                     val out = File(outDir, "$baseName.mp4")
@@ -982,6 +1311,39 @@ class MainActivity : Activity() {
                 runOnUiThread { setStatus("合并失败，已保存无声视频，请反馈这个情况。") }
                 return out
             }
+
+            fun viaHtml5(): File {
+                val label = if (play.html5Height > 0) "视频 ${play.html5Height}p（整段）" else "视频（整段）"
+                runOnUiThread { setStatus("正在下载$label…") }
+                val out = File(outDir, "$baseName.mp4")
+                downloadSegments(play.html5Segments, out)
+                return out
+            }
+
+            val attempts: List<Pair<String, () -> File>> = when {
+                preferHtml5 -> listOf("整段MP4" to ::viaHtml5, "DASH" to ::viaDash)
+                video != null && html5Usable ->
+                    listOf("DASH" to ::viaDash, "整段MP4" to ::viaHtml5)
+                video != null -> listOf("DASH" to ::viaDash)
+                html5Usable -> listOf("整段MP4" to ::viaHtml5)
+                else -> emptyList()
+            }
+            var lastError: Exception? = null
+            for ((name, attempt) in attempts) {
+                try {
+                    return attempt()
+                } catch (e: CanceledException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    if (attempts.size > 1) {
+                        runOnUiThread {
+                            setStatus("$name 下载失败（${e.message}），换另一条路重试…")
+                        }
+                    }
+                }
+            }
+            if (lastError != null) throw lastError
 
             if (play.durlSegments.isNotEmpty()) {
                 val out = File(outDir, "$baseName.mp4")
@@ -1029,8 +1391,35 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Stream-download the first working URL to [dest], reporting progress
-     * mapped into [progressFrom]..[progressTo]. Tries backup URLs on error.
+     * Candidate URLs for a stream: baseUrl + backupUrls, plus mirror-host
+     * swaps for bilivideo/akamaized CDN hosts (some upos nodes answer
+     * HTTP 567 anti-leech while mirrorcos/mirrorhw serve the same path).
+     */
+    private fun expandCandidates(urls: List<String>): List<String> {
+        val out = LinkedHashSet<String>()
+        val mirrors = listOf(
+            "upos-sz-mirrorcos.bilivideo.com",
+            "upos-sz-mirrorhw.bilivideo.com"
+        )
+        for (url in urls) {
+            out += url
+            val uri = Uri.parse(url)
+            val host = uri.host?.lowercase().orEmpty()
+            if (host.contains("bilivideo") || host.contains("akamaized")) {
+                for (mirror in mirrors) {
+                    if (host != mirror) {
+                        out += uri.buildUpon().authority(mirror).build().toString()
+                    }
+                }
+            }
+        }
+        return out.toList()
+    }
+
+    /**
+     * Stream-download the first working candidate URL to [dest], reporting
+     * progress mapped into [progressFrom]..[progressTo]. Each candidate is
+     * retried once; the error message lists the final result per host.
      */
     private fun downloadStream(
         urls: List<String>,
@@ -1039,19 +1428,26 @@ class MainActivity : Activity() {
         progressFrom: Int,
         progressTo: Int
     ) {
-        var lastError: Exception? = null
-        for (url in urls) {
-            try {
-                downloadOnce(url, dest, label, progressFrom, progressTo)
-                return
-            } catch (e: CanceledException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
-                dest.delete()
+        val failures = mutableListOf<String>()
+        for (url in expandCandidates(urls)) {
+            val host = Uri.parse(url).host ?: "?"
+            var lastError: Exception? = null
+            for (attempt in 0..1) {
+                try {
+                    downloadOnce(url, dest, label, progressFrom, progressTo)
+                    return
+                } catch (e: CanceledException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    dest.delete()
+                }
             }
+            failures += "$host：${lastError?.message ?: "未知错误"}"
         }
-        throw ApiException("$label 下载失败：${lastError?.message ?: "未知错误"}")
+        throw ApiException(
+            "$label 下载失败（" + failures.distinct().take(4).joinToString("；") + "）"
+        )
     }
 
     private fun downloadOnce(
@@ -1070,8 +1466,18 @@ class MainActivity : Activity() {
             conn.connectTimeout = 15_000
             conn.readTimeout = 30_000
             conn.requestMethod = "GET"
+            // Full browser header set: bilivideo/upos CDN anti-leech
+            // answers HTTP 567 to bare requests. Referer is the specific
+            // video page; Range is required by some upos nodes.
             conn.setRequestProperty("User-Agent", BROWSER_UA)
-            conn.setRequestProperty("Referer", "https://www.bilibili.com/")
+            conn.setRequestProperty("Referer", currentReferer)
+            conn.setRequestProperty("Origin", "https://www.bilibili.com")
+            conn.setRequestProperty("Accept", "*/*")
+            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            conn.setRequestProperty("Range", "bytes=0-")
+            combinedCookie(includeAnon = true)?.let {
+                conn.setRequestProperty("Cookie", it)
+            }
             val code = conn.responseCode
             if (code in 300..399) {
                 val location = conn.getHeaderField("Location")
@@ -1224,8 +1630,9 @@ class MainActivity : Activity() {
             request.addOption("--audio-format", "mp3")
             request.addOption("--audio-quality", "0")
         } else {
-            val format = "bv*[height<=$quality][vcodec^=avc1]+ba/" +
-                "bv*[height<=$quality]+ba/b[height<=$quality]/b"
+            val cap = if (quality == Int.MAX_VALUE) 4320 else quality
+            val format = "bv*[height<=$cap][vcodec^=avc1]+ba/" +
+                "bv*[height<=$cap]+ba/b[height<=$cap]/b"
             request.addOption("-f", format)
             request.addOption("--merge-output-format", "mp4")
             request.addOption("--embed-metadata")

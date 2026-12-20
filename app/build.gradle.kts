@@ -11,8 +11,8 @@ android {
         applicationId = "com.dayue.bilidownloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         // Dayue's phone (Huawei LYA-AL00) is arm64; shipping one ABI keeps
         // the APK much smaller because youtubedl-android bundles Python/FFmpeg.
@@ -52,4 +52,5 @@ dependencies {
     val youtubedlAndroid = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
+    implementation("com.google.zxing:core:3.5.3")
 }
