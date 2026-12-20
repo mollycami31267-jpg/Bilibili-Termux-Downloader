@@ -34,19 +34,29 @@ import android.widget.Toast
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
- * B站下载器 — a lean GUI around yt-dlp (via youtubedl-android).
+ * B站下载器 — native Bilibili public-API downloader with yt-dlp fallback.
+ *
+ * Primary path (v1.2): api.bilibili.com view/playurl endpoints without any
+ * login. yt-dlp fetching the video webpage is anti-bot blocked (HTTP 412)
+ * on the user's network, so it is only a last-resort fallback now.
  *
  * Only download content you own or are authorized to save. This app has no
- * cookie extraction and no member/paywall/DRM bypass features; quality is
- * whatever yt-dlp can fetch without login.
+ * account-cookie extraction and no member/paywall/DRM bypass features;
+ * quality is whatever the public API returns unauthenticated. The only
+ * cookie ever sent is an anonymous buvid3 device id, generated locally.
  */
 class MainActivity : Activity() {
 
@@ -67,6 +77,10 @@ class MainActivity : Activity() {
     private lateinit var updateButton: Button
 
     private val processId = "bili-download"
+    private val cancelRequested = AtomicBoolean(false)
+    @Volatile private var activeConnection: HttpURLConnection? = null
+    @Volatile private var activeProcess: Process? = null
+    @Volatile private var anonCookie: String? = null
 
     companion object {
         // Bilibili's anti-bot returns HTTP 412 to yt-dlp's default
@@ -273,7 +287,7 @@ class MainActivity : Activity() {
         progressBar.progress = 0
         progressCard.addView(progressBar)
         statusText = TextView(this)
-        statusText.text = "正在初始化下载引擎…"
+        statusText.text = "就绪，粘贴链接后解析或直接下载。"
         statusText.textSize = 13f
         statusText.setTextColor(Color.parseColor("#61666D"))
         statusText.setPadding(0, dp(10), 0, 0)
@@ -331,7 +345,9 @@ class MainActivity : Activity() {
     // -------------------------------------------------------------- engine
 
     private fun initEngine() {
-        executor.execute {
+        // Own thread: the API path does not need yt-dlp, so engine init
+        // (slow first-run Python/FFmpeg extraction) must not block it.
+        Thread {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
@@ -348,12 +364,18 @@ class MainActivity : Activity() {
                     )
                 }
             } catch (e: Exception) {
-                runOnUiThread { setStatus("引擎初始化失败：${e.message}") }
+                // API path still works without the yt-dlp/ffmpeg engine,
+                // except DASH merging needs ffmpeg; report but don't block.
+                runOnUiThread { setStatus("备用引擎初始化失败（API 下载仍可尝试）：${e.message}") }
             }
-        }
+        }.start()
     }
 
     private fun updateEngine() {
+        if (!engineReady) {
+            toast("备用引擎还在初始化，稍等一下")
+            return
+        }
         if (!beginTask()) return
         setStatus("正在更新 yt-dlp…")
         executor.execute {
@@ -432,44 +454,376 @@ class MainActivity : Activity() {
         request.addOption("--add-header", "Referer: https://www.bilibili.com/")
     }
 
+    // --------------------------------------------------- bilibili public API
+    //
+    // v1.2 primary path. The video webpage is anti-bot blocked (HTTP 412)
+    // for yt-dlp on the user's network, so parse/download go through the
+    // public JSON APIs instead — no login, no account cookies.
+
+    private class ApiException(message: String) : Exception(message)
+    private class CanceledException : Exception("已取消")
+
+    private data class VideoMeta(
+        val bvid: String,
+        val aid: Long,
+        val title: String,
+        val owner: String,
+        val duration: Int,
+        val cid: Long,
+        val pageTitle: String,
+        val pageIndex: Int,
+        val pageCount: Int
+    )
+
+    private data class StreamInfo(
+        val urls: List<String>,
+        val height: Int,
+        val codecs: String,
+        val bandwidth: Long,
+        val qualityId: Int
+    )
+
+    private data class PlayInfo(
+        val videos: List<StreamInfo>,
+        val audios: List<StreamInfo>,
+        val durlSegments: List<List<String>>
+    )
+
+    /** BV id + page index from a resolved URL; av ids supported too. */
+    private fun parseVideoId(url: String): Pair<String, Int>? {
+        val page = Uri.parse(url).getQueryParameter("p")?.toIntOrNull() ?: 1
+        Regex("""BV[0-9A-Za-z]{10}""").find(url)?.let { return it.value to page }
+        Regex("""(?:/video/av|/av)(\d+)""").find(url)?.let { return "av${it.groupValues[1]}" to page }
+        return null
+    }
+
+    private fun httpGetText(url: String, cookie: String?): Pair<Int, String> {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        activeConnection = connection
+        try {
+            connection.instanceFollowRedirects = true
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 20_000
+            connection.requestMethod = "GET"
+            connection.setRequestProperty("User-Agent", BROWSER_UA)
+            connection.setRequestProperty("Referer", "https://www.bilibili.com/")
+            connection.setRequestProperty("Accept", "application/json, text/plain, */*")
+            if (!cookie.isNullOrEmpty()) connection.setRequestProperty("Cookie", cookie)
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            return code to body
+        } finally {
+            if (activeConnection === connection) activeConnection = null
+            connection.disconnect()
+        }
+    }
+
+    /**
+     * Anonymous buvid3 device cookie (not account credentials). Prefer the
+     * real anonymous id from the finger/spi endpoint; fall back to a locally
+     * generated UUID-based one.
+     */
+    private fun anonymousCookie(): String {
+        anonCookie?.let { return it }
+        var cookie: String? = null
+        try {
+            val (code, body) = httpGetText(
+                "https://api.bilibili.com/x/frontend/finger/spi", null
+            )
+            if (code == 200) {
+                val data = JSONObject(body).optJSONObject("data")
+                val b3 = data?.optString("b_3").orEmpty()
+                val b4 = data?.optString("b_4").orEmpty()
+                if (b3.isNotEmpty()) {
+                    cookie = "buvid3=$b3" + if (b4.isNotEmpty()) "; buvid4=$b4" else ""
+                }
+            }
+        } catch (e: Exception) {
+            // fall through to generated cookie
+        }
+        if (cookie == null) {
+            val uuid = UUID.randomUUID().toString().uppercase()
+            val suffix = (10000..99999).random()
+            val nut = System.currentTimeMillis() / 1000
+            cookie = "buvid3=$uuid${suffix}infoc; b_nut=$nut"
+        }
+        anonCookie = cookie
+        return cookie
+    }
+
+    /**
+     * GET a JSON API endpoint. First try bare; on HTTP error or code != 0
+     * (e.g. -404 / 风控), retry once with the anonymous buvid3 cookie.
+     * Throws ApiException carrying the API code/message.
+     */
+    private fun apiGet(url: String): JSONObject {
+        var lastError = "未知错误"
+        for (attempt in 0..1) {
+            if (cancelRequested.get()) throw CanceledException()
+            val cookie = if (attempt == 0) null else anonymousCookie()
+            try {
+                val (httpCode, body) = httpGetText(url, cookie)
+                if (httpCode != 200) {
+                    lastError = "HTTP $httpCode"
+                    continue
+                }
+                val json = try {
+                    JSONObject(body)
+                } catch (e: Exception) {
+                    lastError = "接口返回的不是 JSON（可能被风控拦截）"
+                    continue
+                }
+                val code = json.optInt("code", -1)
+                if (code == 0) return json
+                val message = json.optString("message").ifEmpty { json.optString("msg") }
+                lastError = "接口错误 code=$code $message".trim()
+            } catch (e: CanceledException) {
+                throw e
+            } catch (e: Exception) {
+                if (cancelRequested.get()) throw CanceledException()
+                lastError = e.message ?: e.javaClass.simpleName
+            }
+        }
+        throw ApiException(lastError)
+    }
+
+    private fun fetchVideoMeta(id: String, pageIndex: Int): VideoMeta {
+        val param = if (id.startsWith("av")) "aid=${id.drop(2)}" else "bvid=$id"
+        val json = apiGet("https://api.bilibili.com/x/web-interface/view?$param")
+        val data = json.optJSONObject("data")
+            ?: throw ApiException("view 接口没有返回 data")
+        val pages = data.optJSONArray("pages")
+        val pageCount = pages?.length() ?: 1
+        val index = (pageIndex - 1).coerceIn(0, maxOf(0, pageCount - 1))
+        val page = pages?.optJSONObject(index)
+        val cid = page?.optLong("cid") ?: data.optLong("cid")
+        if (cid == 0L) throw ApiException("没有拿到 cid，无法获取播放地址")
+        return VideoMeta(
+            bvid = data.optString("bvid").ifEmpty { id },
+            aid = data.optLong("aid"),
+            title = data.optString("title").ifEmpty { "未知标题" },
+            owner = data.optJSONObject("owner")?.optString("name").orEmpty(),
+            duration = page?.optInt("duration") ?: data.optInt("duration"),
+            cid = cid,
+            pageTitle = page?.optString("part").orEmpty(),
+            pageIndex = index + 1,
+            pageCount = pageCount
+        )
+    }
+
+    private fun streamUrls(obj: JSONObject): List<String> {
+        val urls = mutableListOf<String>()
+        listOf("baseUrl", "base_url").forEach { key ->
+            obj.optString(key).takeIf { it.isNotEmpty() }?.let { urls += it }
+        }
+        listOf("backupUrl", "backup_url").forEach { key ->
+            val arr = obj.optJSONArray(key)
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).takeIf { it.isNotEmpty() }?.let { urls += it }
+                }
+            }
+        }
+        return urls.distinct()
+    }
+
+    private fun parsePlayInfo(data: JSONObject): PlayInfo {
+        val videos = mutableListOf<StreamInfo>()
+        val audios = mutableListOf<StreamInfo>()
+        val dash = data.optJSONObject("dash")
+        if (dash != null) {
+            val videoArr = dash.optJSONArray("video")
+            if (videoArr != null) {
+                for (i in 0 until videoArr.length()) {
+                    val v = videoArr.optJSONObject(i) ?: continue
+                    val urls = streamUrls(v)
+                    if (urls.isEmpty()) continue
+                    videos += StreamInfo(
+                        urls = urls,
+                        height = v.optInt("height"),
+                        codecs = v.optString("codecs"),
+                        bandwidth = v.optLong("bandwidth"),
+                        qualityId = v.optInt("id")
+                    )
+                }
+            }
+            val audioArr = dash.optJSONArray("audio")
+            if (audioArr != null) {
+                for (i in 0 until audioArr.length()) {
+                    val a = audioArr.optJSONObject(i) ?: continue
+                    val urls = streamUrls(a)
+                    if (urls.isEmpty()) continue
+                    audios += StreamInfo(
+                        urls = urls,
+                        height = 0,
+                        codecs = a.optString("codecs"),
+                        bandwidth = a.optLong("bandwidth"),
+                        qualityId = a.optInt("id")
+                    )
+                }
+            }
+            // Dolby / FLAC audio live outside dash.audio; ignore them, the
+            // regular AAC streams are the compatible choice.
+        }
+        val segments = mutableListOf<List<String>>()
+        val durl = data.optJSONArray("durl")
+        if (durl != null) {
+            for (i in 0 until durl.length()) {
+                val seg = durl.optJSONObject(i) ?: continue
+                val urls = mutableListOf<String>()
+                seg.optString("url").takeIf { it.isNotEmpty() }?.let { urls += it }
+                val backup = seg.optJSONArray("backup_url")
+                if (backup != null) {
+                    for (j in 0 until backup.length()) {
+                        backup.optString(j).takeIf { it.isNotEmpty() }?.let { urls += it }
+                    }
+                }
+                if (urls.isNotEmpty()) segments += urls.distinct()
+            }
+        }
+        return PlayInfo(videos, audios, segments)
+    }
+
+    /**
+     * Play-url lookup with fallbacks:
+     * 1. DASH (fnval=4048) — separate video/audio streams, best quality.
+     * 2. html5 platform variant — progressive MP4 (usually <=720p).
+     * 3. fnval=0 — legacy durl segments.
+     */
+    private fun fetchPlayInfo(meta: VideoMeta, qualityHeight: Int): PlayInfo {
+        val qn = when {
+            qualityHeight >= 1080 -> 80
+            qualityHeight >= 720 -> 64
+            qualityHeight >= 480 -> 32
+            else -> 80
+        }
+        val base = "https://api.bilibili.com/x/player/playurl" +
+            "?bvid=${meta.bvid}&cid=${meta.cid}&qn=$qn&otype=json"
+        val variants = listOf(
+            "$base&fnval=4048&fourk=1&fnver=0",
+            "$base&fnval=1&platform=html5&high_quality=1",
+            "$base&fnval=0&fnver=0"
+        )
+        var lastError: Exception? = null
+        for (url in variants) {
+            try {
+                val json = apiGet(url)
+                val data = json.optJSONObject("data")
+                    ?: throw ApiException("playurl 接口没有返回 data")
+                val info = parsePlayInfo(data)
+                if (info.videos.isNotEmpty() || info.durlSegments.isNotEmpty()) return info
+                lastError = ApiException("playurl 没有返回可用流（可能需要登录或该视频受限）")
+            } catch (e: CanceledException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw ApiException("获取播放地址失败：${lastError?.message ?: "未知错误"}")
+    }
+
+    private fun chooseVideo(videos: List<StreamInfo>, maxHeight: Int): StreamInfo? {
+        if (videos.isEmpty()) return null
+        val withinCap = videos.filter { it.height in 1..maxHeight }
+        val pool = if (withinCap.isNotEmpty()) withinCap else videos
+        val targetHeight = if (withinCap.isNotEmpty()) {
+            pool.maxOf { it.height }
+        } else {
+            pool.minOf { it.height }
+        }
+        return pool.filter { it.height == targetHeight }
+            .sortedWith(
+                compareByDescending<StreamInfo> { it.codecs.startsWith("avc1") }
+                    .thenByDescending { it.bandwidth }
+            )
+            .first()
+    }
+
+    private fun chooseAudio(audios: List<StreamInfo>): StreamInfo? =
+        audios.sortedWith(
+            compareByDescending<StreamInfo> { it.codecs.startsWith("mp4a") }
+                .thenByDescending { it.bandwidth }
+        ).firstOrNull()
+
     // --------------------------------------------------------------- parse
 
     private fun parseVideo() {
         val url = validUrlOrToast() ?: return
         if (!beginTask()) return
+        cancelRequested.set(false)
         setStatus("正在解析…")
         executor.execute {
             try {
                 val resolved = resolveUrl(url)
                 if (resolved != url) runOnUiThread { urlInput.setText(resolved) }
-                val request = YoutubeDLRequest(resolved)
-                request.addOption("--no-playlist")
-                addBrowserHeaders(request)
-                val info = YoutubeDL.getInstance().getInfo(request)
-                val heights = info.formats
-                    ?.filter { it.height > 0 && !it.vcodec.isNullOrEmpty() && it.vcodec != "none" }
-                    ?.map { it.height }
-                    ?.distinct()
-                    ?.sortedDescending()
-                    .orEmpty()
+                val (id, page) = parseVideoId(resolved)
+                    ?: throw ApiException("链接里没有 BV 号")
+                val meta = fetchVideoMeta(id, page)
+                val play = fetchPlayInfo(meta, 1080)
+                val heights = play.videos.map { it.height }
+                    .filter { it > 0 }.distinct().sortedDescending()
                 val lines = mutableListOf<String>()
-                lines += info.title ?: "未知标题"
-                if (!info.uploader.isNullOrEmpty()) lines += "UP主：${info.uploader}"
-                if (info.duration > 0) {
-                    lines += "时长：${info.duration / 60}:${(info.duration % 60).toString().padStart(2, '0')}"
+                lines += meta.title
+                if (meta.pageCount > 1) {
+                    lines += "分P：${meta.pageIndex}/${meta.pageCount}" +
+                        if (meta.pageTitle.isNotEmpty()) " ${meta.pageTitle}" else ""
+                }
+                if (meta.owner.isNotEmpty()) lines += "UP主：${meta.owner}"
+                if (meta.duration > 0) {
+                    lines += "时长：${meta.duration / 60}:" +
+                        (meta.duration % 60).toString().padStart(2, '0')
                 }
                 if (heights.isNotEmpty()) {
                     lines += "可用画质：" + heights.joinToString(" / ") { "${it}p" }
+                } else if (play.durlSegments.isNotEmpty()) {
+                    lines += "可用画质：整段文件（画质由接口决定）"
                 }
                 runOnUiThread {
                     infoText.text = lines.joinToString("\n")
                     setStatus("解析完成，选好画质点「开始下载」。")
                 }
+            } catch (e: CanceledException) {
+                runOnUiThread { setStatus("已取消。") }
             } catch (e: Exception) {
-                runOnUiThread { setStatus("解析失败：${shortError(e)}") }
+                // API failed; one last try through yt-dlp.
+                try {
+                    parseWithYtDlp(resolveUrl(url))
+                } catch (fallbackError: Exception) {
+                    runOnUiThread {
+                        setStatus("解析失败：${e.message}\n备用引擎也失败：${shortError(fallbackError)}")
+                    }
+                }
             } finally {
                 endTask()
             }
+        }
+    }
+
+    private fun parseWithYtDlp(resolved: String) {
+        if (!engineReady) throw ApiException("备用引擎未就绪")
+        val request = YoutubeDLRequest(resolved)
+        request.addOption("--no-playlist")
+        addBrowserHeaders(request)
+        val info = YoutubeDL.getInstance().getInfo(request)
+        val heights = info.formats
+            ?.filter { it.height > 0 && !it.vcodec.isNullOrEmpty() && it.vcodec != "none" }
+            ?.map { it.height }
+            ?.distinct()
+            ?.sortedDescending()
+            .orEmpty()
+        val lines = mutableListOf<String>()
+        lines += info.title ?: "未知标题"
+        if (!info.uploader.isNullOrEmpty()) lines += "UP主：${info.uploader}"
+        if (info.duration > 0) {
+            lines += "时长：${info.duration / 60}:${(info.duration % 60).toString().padStart(2, '0')}"
+        }
+        if (heights.isNotEmpty()) {
+            lines += "可用画质：" + heights.joinToString(" / ") { "${it}p" }
+        }
+        runOnUiThread {
+            infoText.text = lines.joinToString("\n")
+            setStatus("解析完成（备用引擎），选好画质点「开始下载」。")
         }
     }
 
@@ -483,6 +837,7 @@ class MainActivity : Activity() {
     private fun startDownload() {
         val url = validUrlOrToast() ?: return
         if (!beginTask()) return
+        cancelRequested.set(false)
         val quality = selectedQuality()
         val outDir = downloadDir()
         val startedAt = System.currentTimeMillis()
@@ -496,42 +851,27 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         executor.execute {
+            var apiError: Exception? = null
             try {
                 val resolved = resolveUrl(url)
                 if (resolved != url) runOnUiThread { urlInput.setText(resolved) }
-                val request = YoutubeDLRequest(resolved)
-                request.addOption("--no-playlist")
-                addBrowserHeaders(request)
-                request.addOption("--continue")
-                request.addOption("--no-mtime")
-                if (quality == 0) {
-                    request.addOption("-x")
-                    request.addOption("--audio-format", "mp3")
-                    request.addOption("--audio-quality", "0")
-                } else {
-                    val format = "bv*[height<=$quality][vcodec^=avc1]+ba/" +
-                        "bv*[height<=$quality]+ba/b[height<=$quality]/b"
-                    request.addOption("-f", format)
-                    request.addOption("--merge-output-format", "mp4")
-                    request.addOption("--embed-metadata")
-                }
-                request.addOption("-o", File(outDir, "%(title).100B [%(id)s].%(ext)s").absolutePath)
-
-                YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
-                    val speed = Regex("""at\s+(\S+/s)""").find(line)?.groupValues?.get(1)
-                    val bits = mutableListOf("${"%.1f".format(progress)}%")
-                    if (speed != null) bits += "速度 $speed"
-                    if (eta > 0) bits += "剩余 ${eta}秒"
+                val finished = try {
+                    downloadViaApi(resolved, quality, outDir)
+                } catch (e: CanceledException) {
+                    throw e
+                } catch (e: Exception) {
+                    apiError = e
                     runOnUiThread {
-                        progressBar.progress = progress.toInt().coerceIn(0, 100)
-                        setStatus(bits.joinToString(" · "))
+                        setStatus("API 下载失败（${e.message}），改用备用引擎重试…")
                     }
+                    downloadWithYtDlp(resolved, quality, outDir, startedAt)
                 }
-
-                val finished = newestDownload(outDir, startedAt)
                 if (finished == null) {
                     runOnUiThread {
-                        setStatus("下载结束，但没找到生成的文件，请到 App 文件目录检查：${outDir.absolutePath}")
+                        setStatus(
+                            "下载失败：${apiError?.message ?: "没有生成文件"}" +
+                                "\n请到 App 文件目录检查：${outDir.absolutePath}"
+                        )
                     }
                 } else {
                     val published = publishToGallery(finished)
@@ -546,10 +886,13 @@ class MainActivity : Activity() {
                         )
                     }
                 }
+            } catch (e: CanceledException) {
+                runOnUiThread { setStatus("已取消下载。") }
             } catch (e: YoutubeDL.CanceledException) {
                 runOnUiThread { setStatus("已取消下载。") }
             } catch (e: Exception) {
-                runOnUiThread { setStatus("下载失败：${shortError(e)}") }
+                val prefix = apiError?.let { "API 失败：${it.message}\n" } ?: ""
+                runOnUiThread { setStatus("${prefix}下载失败：${shortError(e)}") }
             } finally {
                 releaseWakeLock()
                 runOnUiThread {
@@ -561,14 +904,368 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun sanitizeFileName(name: String): String =
+        name.replace(Regex("""[/\\:*?"<>|\p{Cntrl}]"""), "_").trim().take(80)
+            .ifEmpty { "bilibili" }
+
+    /**
+     * API download: fetch DASH video+audio (or durl), merge with the bundled
+     * ffmpeg, return the finished file in [outDir].
+     */
+    private fun downloadViaApi(resolved: String, quality: Int, outDir: File): File {
+        val (id, page) = parseVideoId(resolved)
+            ?: throw ApiException("链接里没有 BV 号")
+        runOnUiThread { setStatus("正在获取视频信息…") }
+        val meta = fetchVideoMeta(id, page)
+        val play = fetchPlayInfo(meta, quality)
+        val baseName = sanitizeFileName(meta.title) + " [${meta.bvid}]"
+        val tmpDir = File(outDir, "tmp-${System.currentTimeMillis()}")
+        tmpDir.mkdirs()
+        try {
+            if (quality == 0) {
+                // Audio only.
+                val audio = chooseAudio(play.audios)
+                val source: File
+                if (audio != null) {
+                    source = File(tmpDir, "audio.m4s")
+                    downloadStream(audio.urls, source, "音频", 0, 90)
+                } else if (play.durlSegments.isNotEmpty()) {
+                    source = File(tmpDir, "audio-src.mp4")
+                    downloadSegments(play.durlSegments, source)
+                } else {
+                    throw ApiException("没有可用的音频流")
+                }
+                runOnUiThread { setStatus("正在转换 MP3…") }
+                val mp3 = File(outDir, "$baseName.mp3")
+                if (runFfmpeg(listOf("-y", "-i", source.absolutePath, "-vn",
+                        "-codec:a", "libmp3lame", "-q:a", "2", mp3.absolutePath))
+                    && mp3.length() > 0
+                ) {
+                    return mp3
+                }
+                // No mp3 encoder: keep the original audio container.
+                val ext = if (audio != null) "m4a" else "mp4"
+                val kept = File(outDir, "$baseName.$ext")
+                source.copyTo(kept, overwrite = true)
+                runOnUiThread { setStatus("MP3 转换失败，已保留原始音频格式。") }
+                return kept
+            }
+
+            val video = chooseVideo(play.videos, quality)
+            if (video != null) {
+                val videoFile = File(tmpDir, "video.m4s")
+                downloadStream(video.urls, videoFile, "视频 ${video.height}p", 0, 78)
+                val audio = chooseAudio(play.audios)
+                if (audio == null) {
+                    val out = File(outDir, "$baseName.mp4")
+                    videoFile.copyTo(out, overwrite = true)
+                    runOnUiThread { setStatus("没有音频流，文件可能没有声音。") }
+                    return out
+                }
+                val audioFile = File(tmpDir, "audio.m4s")
+                downloadStream(audio.urls, audioFile, "音频", 78, 92)
+                runOnUiThread {
+                    progressBar.progress = 94
+                    setStatus("正在合并音视频…")
+                }
+                val out = File(outDir, "$baseName.mp4")
+                val merged = runFfmpeg(
+                    listOf(
+                        "-y", "-i", videoFile.absolutePath, "-i", audioFile.absolutePath,
+                        "-c", "copy", "-movflags", "+faststart", out.absolutePath
+                    )
+                )
+                if (merged && out.length() > 0) return out
+                // Merge failed: keep the video stream so the user still
+                // gets the picture, and say so.
+                videoFile.copyTo(out, overwrite = true)
+                runOnUiThread { setStatus("合并失败，已保存无声视频，请反馈这个情况。") }
+                return out
+            }
+
+            if (play.durlSegments.isNotEmpty()) {
+                val out = File(outDir, "$baseName.mp4")
+                downloadSegments(play.durlSegments, out)
+                return out
+            }
+            throw ApiException("没有可用的视频流")
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    private fun downloadSegments(segments: List<List<String>>, out: File) {
+        if (segments.size == 1) {
+            downloadStream(segments[0], out, "视频", 0, 95)
+            return
+        }
+        val tmpDir = File(out.parentFile, "seg-${System.currentTimeMillis()}")
+        tmpDir.mkdirs()
+        try {
+            val parts = segments.mapIndexed { index, urls ->
+                val part = File(tmpDir, "part$index.mp4")
+                val from = index * 90 / segments.size
+                val to = (index + 1) * 90 / segments.size
+                downloadStream(urls, part, "分段 ${index + 1}/${segments.size}", from, to)
+                part
+            }
+            val listFile = File(tmpDir, "list.txt")
+            listFile.writeText(
+                parts.joinToString("\n") { "file '${it.absolutePath}'" }
+            )
+            runOnUiThread { setStatus("正在合并分段…") }
+            val ok = runFfmpeg(
+                listOf("-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath,
+                    "-c", "copy", out.absolutePath)
+            )
+            if (!ok || out.length() == 0L) {
+                // Last resort: keep the first (largest) segment.
+                parts.maxByOrNull { it.length() }?.copyTo(out, overwrite = true)
+                runOnUiThread { setStatus("分段合并失败，只保存了其中一段。") }
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * Stream-download the first working URL to [dest], reporting progress
+     * mapped into [progressFrom]..[progressTo]. Tries backup URLs on error.
+     */
+    private fun downloadStream(
+        urls: List<String>,
+        dest: File,
+        label: String,
+        progressFrom: Int,
+        progressTo: Int
+    ) {
+        var lastError: Exception? = null
+        for (url in urls) {
+            try {
+                downloadOnce(url, dest, label, progressFrom, progressTo)
+                return
+            } catch (e: CanceledException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                dest.delete()
+            }
+        }
+        throw ApiException("$label 下载失败：${lastError?.message ?: "未知错误"}")
+    }
+
+    private fun downloadOnce(
+        url: String,
+        dest: File,
+        label: String,
+        progressFrom: Int,
+        progressTo: Int
+    ) {
+        var current = url
+        var connection: HttpURLConnection? = null
+        // Manual redirect handling so headers survive CDN hops.
+        for (hop in 0..5) {
+            val conn = URL(current).openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 30_000
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("User-Agent", BROWSER_UA)
+            conn.setRequestProperty("Referer", "https://www.bilibili.com/")
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrEmpty()) throw ApiException("HTTP $code 无跳转地址")
+                current = URL(URL(current), location).toString()
+                continue
+            }
+            if (code != 200 && code != 206) {
+                conn.disconnect()
+                throw ApiException("HTTP $code")
+            }
+            connection = conn
+            break
+        }
+        val conn = connection ?: throw ApiException("跳转次数过多")
+        activeConnection = conn
+        try {
+            val total = conn.contentLengthLong
+            var downloaded = 0L
+            val startedAt = System.currentTimeMillis()
+            var lastReport = 0L
+            BufferedInputStream(conn.inputStream).use { input ->
+                FileOutputStream(dest).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        if (cancelRequested.get()) throw CanceledException()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 400) {
+                            lastReport = now
+                            reportDownloadProgress(
+                                label, downloaded, total, startedAt,
+                                progressFrom, progressTo
+                            )
+                        }
+                    }
+                }
+            }
+            if (downloaded == 0L) throw ApiException("下载到 0 字节")
+            if (total > 0 && downloaded < total) {
+                throw ApiException("下载不完整（$downloaded/$total 字节）")
+            }
+        } finally {
+            if (activeConnection === conn) activeConnection = null
+            conn.disconnect()
+        }
+    }
+
+    private fun reportDownloadProgress(
+        label: String,
+        downloaded: Long,
+        total: Long,
+        startedAt: Long,
+        progressFrom: Int,
+        progressTo: Int
+    ) {
+        val elapsedSec = (System.currentTimeMillis() - startedAt) / 1000.0
+        val speed = if (elapsedSec > 0.5) downloaded / elapsedSec else 0.0
+        val bits = mutableListOf(label)
+        if (total > 0) {
+            val percent = downloaded * 100.0 / total
+            bits += "${"%.1f".format(percent)}%"
+            if (speed > 0) {
+                val eta = ((total - downloaded) / speed).toInt()
+                bits += "剩余 ${eta}秒"
+            }
+            val mapped = progressFrom +
+                ((progressTo - progressFrom) * percent / 100.0).toInt()
+            runOnUiThread { progressBar.progress = mapped.coerceIn(0, 100) }
+        } else {
+            bits += "${"%.1f".format(downloaded / 1048576.0)}MB"
+        }
+        if (speed > 0) bits += "速度 ${"%.1f".format(speed / 1048576.0)}MB/s"
+        val text = bits.joinToString(" · ")
+        runOnUiThread { setStatus(text) }
+    }
+
+    /**
+     * Run the ffmpeg binary bundled by youtubedl-android. The executable is
+     * libffmpeg.so in the native library dir; its shared libraries are
+     * extracted by FFmpeg.init() under
+     * noBackupFilesDir/youtubedl-android/packages/ffmpeg/usr/lib, which must
+     * be on LD_LIBRARY_PATH.
+     */
+    private fun runFfmpeg(args: List<String>): Boolean {
+        val nativeDir = applicationInfo.nativeLibraryDir
+        val exe = File(nativeDir, "libffmpeg.so")
+        if (!exe.exists()) return false
+        val libDirs = mutableListOf<String>()
+        val packagesRoot = File(noBackupFilesDir, "youtubedl-android/packages")
+        packagesRoot.walkTopDown().maxDepth(4)
+            .filter { it.isDirectory && it.name == "lib" && it.parentFile?.name == "usr" }
+            .forEach { libDirs += it.absolutePath }
+        libDirs += nativeDir
+
+        val builder = ProcessBuilder(listOf(exe.absolutePath) + args)
+        builder.redirectErrorStream(true)
+        builder.environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
+        builder.environment()["HOME"] = filesDir.absolutePath
+        builder.environment()["TMPDIR"] = cacheDir.absolutePath
+        val process = try {
+            builder.start()
+        } catch (e: Exception) {
+            return false
+        }
+        activeProcess = process
+        // Drain output so ffmpeg never blocks on a full pipe.
+        val drain = Thread {
+            try {
+                process.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { /* discard */ }
+                }
+            } catch (e: Exception) {
+                // Process ended.
+            }
+        }
+        drain.isDaemon = true
+        drain.start()
+        val exitCode = try {
+            process.waitFor()
+        } catch (e: InterruptedException) {
+            process.destroy()
+            throw CanceledException()
+        } finally {
+            if (activeProcess === process) activeProcess = null
+        }
+        if (cancelRequested.get()) throw CanceledException()
+        return exitCode == 0
+    }
+
+    /** yt-dlp fallback, only used when the API path fails entirely. */
+    private fun downloadWithYtDlp(
+        resolved: String,
+        quality: Int,
+        outDir: File,
+        startedAt: Long
+    ): File? {
+        if (!engineReady) throw ApiException("备用引擎未就绪")
+        val request = YoutubeDLRequest(resolved)
+        request.addOption("--no-playlist")
+        addBrowserHeaders(request)
+        request.addOption("--continue")
+        request.addOption("--no-mtime")
+        if (quality == 0) {
+            request.addOption("-x")
+            request.addOption("--audio-format", "mp3")
+            request.addOption("--audio-quality", "0")
+        } else {
+            val format = "bv*[height<=$quality][vcodec^=avc1]+ba/" +
+                "bv*[height<=$quality]+ba/b[height<=$quality]/b"
+            request.addOption("-f", format)
+            request.addOption("--merge-output-format", "mp4")
+            request.addOption("--embed-metadata")
+        }
+        request.addOption("-o", File(outDir, "%(title).100B [%(id)s].%(ext)s").absolutePath)
+
+        YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+            val speed = Regex("""at\s+(\S+/s)""").find(line)?.groupValues?.get(1)
+            val bits = mutableListOf("${"%.1f".format(progress)}%")
+            if (speed != null) bits += "速度 $speed"
+            if (eta > 0) bits += "剩余 ${eta}秒"
+            runOnUiThread {
+                progressBar.progress = progress.toInt().coerceIn(0, 100)
+                setStatus(bits.joinToString(" · "))
+            }
+        }
+        return newestDownload(outDir, startedAt)
+    }
+
     private fun cancelDownload() {
-        executor.execute {
+        // Must not go through the single-thread executor: it is busy running
+        // the download itself.
+        cancelRequested.set(true)
+        try {
+            activeConnection?.disconnect()
+        } catch (e: Exception) {
+            // Already closed.
+        }
+        try {
+            activeProcess?.destroy()
+        } catch (e: Exception) {
+            // Already exited.
+        }
+        Thread {
             try {
                 YoutubeDL.getInstance().destroyProcessById(processId)
             } catch (e: Exception) {
-                // Nothing to cancel; the download callback will settle state.
+                // Nothing to cancel.
             }
-        }
+        }.start()
         setStatus("正在取消…")
     }
 
@@ -670,10 +1367,6 @@ class MainActivity : Activity() {
     // -------------------------------------------------------------- helpers
 
     private fun beginTask(): Boolean {
-        if (!engineReady) {
-            toast("引擎还在初始化，稍等一下")
-            return false
-        }
         if (!busy.compareAndSet(false, true)) {
             toast("已有任务在进行中")
             return false

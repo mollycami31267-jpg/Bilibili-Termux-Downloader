@@ -11,8 +11,8 @@ android {
         applicationId = "com.dayue.bilidownloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
 
         // Dayue's phone (Huawei LYA-AL00) is arm64; shipping one ABI keeps
         // the APK much smaller because youtubedl-android bundles Python/FFmpeg.

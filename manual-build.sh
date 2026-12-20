@@ -76,8 +76,8 @@ sed 's|<manifest |<manifest package="com.dayue.bilidownloader" |' \
   --extra-packages com.yausername.youtubedl_android:com.yausername.ffmpeg:com.yausername.youtubedl_common \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
-  --version-code 2 \
-  --version-name 1.1 \
+  --version-code 3 \
+  --version-name 1.2 \
   "$WORK/compiled/app.zip" "$WORK/compiled/lib.zip"
 
 # --- compile ---------------------------------------------------------------
@@ -114,14 +114,21 @@ cp "$WORK/unsigned.apk" "$WORK/packaged.apk"
 (cd "$WORK/staging" && zip -q -r ../packaged.apk classes.dex lib)
 "$BT/zipalign" -p -f 4 "$WORK/packaged.apk" "$WORK/aligned.apk"
 
-if [ ! -s "$WORK/debug.keystore" ]; then
-  keytool -genkeypair -keystore "$WORK/debug.keystore" \
-    -storepass android -keypass android \
-    -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1
+# Prefer the fixed keystore so successive builds upgrade in place on the
+# user's phone (v1.1 was signed with ~/workspace/tools/bili-debug.keystore).
+KEYSTORE="${BILI_KEYSTORE:-$HOME/workspace/tools/bili-debug.keystore}"
+if [ ! -s "$KEYSTORE" ]; then
+  KEYSTORE="$WORK/debug.keystore"
+  if [ ! -s "$KEYSTORE" ]; then
+    keytool -genkeypair -keystore "$KEYSTORE" \
+      -storepass android -keypass android \
+      -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1
+  fi
 fi
+echo "Signing with: $KEYSTORE"
 "$BT/apksigner" sign \
-  --ks "$WORK/debug.keystore" \
+  --ks "$KEYSTORE" \
   --ks-pass pass:android --key-pass pass:android \
   --out "$WORK/BiliDownloader-debug.apk" \
   "$WORK/aligned.apk"

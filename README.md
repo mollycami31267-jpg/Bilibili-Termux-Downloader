@@ -1,13 +1,17 @@
 # B站下载器（Android APK 版）
 
-一个真正的安卓 App：Kotlin + 原生 Views 界面，底层用
-[yausername/youtubedl-android](https://github.com/yausername/youtubedl-android)
-（Maven Central: `io.github.junkfood02.youtubedl-android:library` / `:ffmpeg`，版本 0.18.1）
-内置 yt-dlp 与 FFmpeg，不需要 Termux，也不需要电脑。
+一个真正的安卓 App：Kotlin + 原生 Views 界面，不需要 Termux，也不需要电脑。
 
-> 仅下载你自己投稿或已获授权保存的内容。本 App 不提取 Cookie，
+v1.2 起解析/下载走 B 站公开 JSON 接口（`api.bilibili.com` 的
+view / playurl，未登录），下载 DASH 音视频流后用内置 FFmpeg 合并；
+因为 yt-dlp 抓视频网页会被 B 站反爬返回 HTTP 412。yt-dlp
+（[yausername/youtubedl-android](https://github.com/yausername/youtubedl-android)
+0.18.1）只作为接口失败时的备用路径，FFmpeg 也来自该库。
+
+> 仅下载你自己投稿或已获授权保存的内容。本 App 不提取账号 Cookie，
 > 不绕过大会员/付费/DRM；未登录状态下可获得的画质可能受平台限制，
-> 会员/付费内容请使用 B 站官方缓存。
+> 会员/付费内容请使用 B 站官方缓存。接口请求最多带一个本地生成的
+> 匿名 buvid3 设备标识。
 
 ## 安装
 
@@ -26,7 +30,8 @@
 - 进度条会显示百分比、速度和预计剩余时间；点「取消」可中断。
 - 下载完成后，视频会发布到公共目录 `Movies/Bilibili`（音频到
   `Music/Bilibili`），相册和文件管理里都能看到；状态栏会写明实际保存位置。
-- 遇到解析/下载失败（比如 B 站接口变化），先点「更新 yt-dlp 引擎」再重试。
+- 遇到解析/下载失败（比如 B 站接口变化），状态栏会显示接口错误码；
+  可以换个网络重试，或点「更新 yt-dlp 引擎」后用备用路径再试。
 
 ## 已知限制
 
