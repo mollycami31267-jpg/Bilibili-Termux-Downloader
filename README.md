@@ -16,9 +16,15 @@ view / playurl），下载 DASH 音视频流后用内置 FFmpeg 合并；
 > 登录信息只保存在这台手机的 App 私有空间里，退出登录即清除；
 > 未登录请求最多带一个本地生成的匿名 buvid3 设备标识。
 
+## 下载
+
+APK 安装包发布在
+[Releases](https://github.com/mollycami31267-jpg/Bilibili-Termux-Downloader/releases/latest)
+页面，下载其中的 `.apk` 文件即可（arm64 设备）。
+
 ## 安装
 
-1. 把 `BiliDownloader-debug.apk` 下载到手机（arm64 设备，如华为 LYA-AL00）。
+1. 把下载的 APK 文件存到手机（arm64 设备，如华为 LYA-AL00）。
 2. 点开 APK 安装；系统提示「未知来源/外部来源应用」时，
    按提示允许当前文件管理器/浏览器安装应用，再继续安装。
 3. 这是 debug 签名的 APK，仅供自用；不要把它当正式发布包分发。
