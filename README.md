@@ -1,47 +1,63 @@
-# Bilibili-Termux-Downloader
+# B站下载器（Android APK 版）
 
-一个基于 Termux + yt-dlp 的 B站视频下载工具。
+一个真正的安卓 App：Kotlin + 原生 Views 界面，底层用
+[yausername/youtubedl-android](https://github.com/yausername/youtubedl-android)
+（Maven Central: `io.github.junkfood02.youtubedl-android:library` / `:ffmpeg`，版本 0.18.1）
+内置 yt-dlp 与 FFmpeg，不需要 Termux，也不需要电脑。
 
-
-## 功能
-
-- 支持B站视频下载
-- 自动合并音视频
-- 自动保存到手机Download目录
-- 支持多P视频
-- 支持Android Termux
-
+> 仅下载你自己投稿或已获授权保存的内容。本 App 不提取 Cookie，
+> 不绕过大会员/付费/DRM；未登录状态下可获得的画质可能受平台限制，
+> 会员/付费内容请使用 B 站官方缓存。
 
 ## 安装
 
-
-```bash
-git clone https://github.com/你的用户名/Bilibili-Termux-Downloader.git
-
-cd Bilibili-Termux-Downloader
-
-bash install.sh
-
+1. 把 `BiliDownloader-debug.apk` 下载到手机（arm64 设备，如华为 LYA-AL00）。
+2. 点开 APK 安装；系统提示「未知来源/外部来源应用」时，
+   按提示允许当前文件管理器/浏览器安装应用，再继续安装。
+3. 这是 debug 签名的 APK，仅供自用；不要把它当正式发布包分发。
 
 ## 使用
 
+- 打开 App，粘贴 bilibili.com 或 b23.tv 链接（或点「粘贴链接」）。
+- 也可以在 B 站 App 里点「分享 → B站下载器」，链接会自动填进来；
+  用浏览器打开 B 站链接时也可以选择用本 App 打开。
+- 点「解析视频」可先看标题、UP主、时长和可用画质。
+- 选画质：1080p / 720p / 480p / 只要音频（MP3），点「开始下载」。
+- 进度条会显示百分比、速度和预计剩余时间；点「取消」可中断。
+- 下载完成后，视频会发布到公共目录 `Movies/Bilibili`（音频到
+  `Music/Bilibili`），相册和文件管理里都能看到；状态栏会写明实际保存位置。
+- 遇到解析/下载失败（比如 B 站接口变化），先点「更新 yt-dlp 引擎」再重试。
 
-./bilibili.sh 视频链接
-示例：
-./bilibili.sh https://www.bilibili.com/video/BVxxxx
+## 已知限制
 
+- 只打包了 arm64-v8a，x86 模拟器和 32 位设备装不了。
+- 下载时请保持 App 在前台：本 App 用了唤醒锁和屏幕常亮，
+  但华为等厂商的后台管理仍可能杀掉长时间后台任务。
+- 没有登录功能，画质上限取决于未登录状态下平台愿意给的流；
+  脚本里选 1080p 不等于能突破限制。
+- 多 P 视频默认只下载当前 P（`--no-playlist`）。
 
-## 环境
+## 从源码构建
 
+需要 JDK 17 和 Android SDK（platform 35、build-tools 35.0.0）：
 
-Android
-Termux
-Python
-yt-dlp
-ffmpeg
+```bash
+./gradlew assembleDebug
+# APK 在 app/build/outputs/apk/debug/app-debug.apk
+```
 
+也可以把本工程推到 GitHub，在仓库的 Actions 页手动运行
+`Build debug APK` 工作流，构建完成后在 Artifacts 里下载
+`BiliDownloader-debug`，全程只用手机浏览器就能完成。
 
-## 声明
+## 技术说明
 
-
-请仅下载自己拥有权限保存的视频，使用本下载器出现的任何法律问题自负
+- Kotlin + 原生 Android Views（无 Compose），构建较轻。
+- AGP 8.7.3 / Kotlin 2.0.21 / Gradle 8.9 / compileSdk 35 / minSdk 26。
+- yt-dlp 参数与之前的 Termux 网页版一致：`--no-playlist`、
+  `bv*[height<=H][vcodec^=avc1]+ba/bv*[height<=H]+ba/b[height<=H]/b`、
+  `--merge-output-format mp4`，音频 `-x --audio-format mp3`，
+  文件名 `%(title).100B [%(id)s].%(ext)s`。
+- 下载先写入 App 专属外部 Movies 目录，完成后用 MediaStore
+  发布到公共 `Movies/Bilibili`（Android 10+），旧系统走公共目录 + 媒体扫描。
+- youtubedl-android 为 GPL-3.0 许可；如要分发本 App，请遵守其许可条款。
